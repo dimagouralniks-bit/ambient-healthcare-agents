@@ -1,0 +1,186 @@
+name: Cursor Rollouts Deployment Reporting
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Target Rollouts environment ID'
+        required: false
+        default: 'production'
+        type: string
+      service:
+        description: 'Target Rollouts service ID'
+        required: false
+        default: 'ambient-healthcare-agents'
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  ROLLOUTS_ENV: ${{ inputs.environment || 'production' }}
+  ROLLOUTS_SERVICE: ${{ inputs.service || 'ambient-healthcare-agents' }}
+  DEPLOY_SOURCE_URI: https://github.com/${{ github.repository }}
+  GIT_SHA: ${{ github.sha }}
+  CI_JOB_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+jobs:
+  report-deployment:
+    name: Report Deployment to Cursor Rollouts
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Report deployment started to Cursor Rollouts
+        id: rollouts_start
+        continue-on-error: true
+        env:
+          CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${CURSOR_API_KEY:-}" ]; then
+            echo "CURSOR_API_KEY secret is not configured; skipping Rollouts start report."
+            exit 0
+          fi
+
+          TOKEN=$(curl -sS -X POST https://api2.cursor.sh/auth/exchange_user_api_key \
+            -H "Authorization: Bearer ${CURSOR_API_KEY}" \
+            -H "Content-Type: application/json" \
+            -d '{}' \
+            | jq -r '.accessToken // empty') || true
+
+          if [ -z "${TOKEN:-}" ]; then
+            echo "Warning: Failed to exchange CURSOR_API_KEY for access token; skipping Rollouts start report."
+            exit 0
+          fi
+          echo "::add-mask::${TOKEN}"
+
+          ENV_PAYLOAD=$(jq -n --arg env "${ROLLOUTS_ENV}" \
+            '{environmentId: $env, environment: {displayName: $env}}')
+          curl -sS -X POST https://api.cursor.com/factory.v1.DeploymentsService/CreateEnvironment \
+            -H "Authorization: Bearer ${TOKEN}" \
+            -H "Content-Type: application/json" \
+            -H "Connect-Protocol-Version: 1" \
+            -d "${ENV_PAYLOAD}" >/dev/null || true
+
+          SVC_PAYLOAD=$(jq -n --arg service "${ROLLOUTS_SERVICE}" \
+            '{serviceId: $service, service: {displayName: $service}}')
+          curl -sS -X POST https://api.cursor.com/factory.v1.DeploymentsService/CreateService \
+            -H "Authorization: Bearer ${TOKEN}" \
+            -H "Content-Type: application/json" \
+            -H "Connect-Protocol-Version: 1" \
+            -d "${SVC_PAYLOAD}" >/dev/null || true
+
+          DEPLOY_PAYLOAD=$(jq -n \
+            --arg deploySourceUri "${DEPLOY_SOURCE_URI}" \
+            --arg environment "environments/${ROLLOUTS_ENV}" \
+            --arg service "services/${ROLLOUTS_SERVICE}" \
+            --arg deployVersion "${GIT_SHA}" \
+            --arg actor "${CI_JOB_URL}" \
+            '{
+              deployment: {
+                deploySourceUri: $deploySourceUri,
+                environment: $environment,
+                service: $service,
+                deployVersion: $deployVersion
+              },
+              event: {
+                started: {},
+                actor: $actor
+              }
+            }')
+
+          DEPLOYMENT=$(curl -sS -X POST https://api.cursor.com/factory.v1.DeploymentsService/CreateDeployment \
+            -H "Authorization: Bearer ${TOKEN}" \
+            -H "Content-Type: application/json" \
+            -H "Connect-Protocol-Version: 1" \
+            -d "${DEPLOY_PAYLOAD}" \
+            | jq -r '.deployment.name // empty') || true
+
+          if [ -z "${DEPLOYMENT:-}" ]; then
+            echo "Warning: Failed to create Rollouts deployment; skipping deployment tracking."
+            exit 0
+          fi
+
+          echo "deployment_name=${DEPLOYMENT}" >> "${GITHUB_OUTPUT}"
+          echo "Created Rollouts deployment: ${DEPLOYMENT}"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Report deployment finished to Cursor Rollouts
+        if: always()
+        continue-on-error: true
+        env:
+          CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
+          DEPLOYMENT: ${{ steps.rollouts_start.outputs.deployment_name }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${CURSOR_API_KEY:-}" ] || [ -z "${DEPLOYMENT:-}" ]; then
+            echo "Missing CURSOR_API_KEY or deployment name; skipping Rollouts finish report."
+            exit 0
+          fi
+
+          TOKEN=$(curl -sS -X POST https://api2.cursor.sh/auth/exchange_user_api_key \
+            -H "Authorization: Bearer ${CURSOR_API_KEY}" \
+            -H "Content-Type: application/json" \
+            -d '{}' \
+            | jq -r '.accessToken // empty') || true
+
+          if [ -z "${TOKEN:-}" ]; then
+            echo "Warning: Failed to exchange CURSOR_API_KEY for access token; skipping Rollouts finish report."
+            exit 0
+          fi
+          echo "::add-mask::${TOKEN}"
+
+          case "${JOB_STATUS}" in
+            success)
+              EVENT_PAYLOAD=$(jq -n \
+                --arg name "${DEPLOYMENT}" \
+                --arg actor "${CI_JOB_URL}" \
+                '{
+                  name: $name,
+                  event: {
+                    completed: {succeeded: {}},
+                    actor: $actor
+                  }
+                }')
+              ;;
+            cancelled)
+              EVENT_PAYLOAD=$(jq -n \
+                --arg name "${DEPLOYMENT}" \
+                --arg actor "${CI_JOB_URL}" \
+                '{
+                  name: $name,
+                  event: {
+                    aborted: {},
+                    actor: $actor
+                  }
+                }')
+              ;;
+            *)
+              EVENT_PAYLOAD=$(jq -n \
+                --arg name "${DEPLOYMENT}" \
+                --arg actor "${CI_JOB_URL}" \
+                --arg message "GitHub Actions deployment job finished with status: ${JOB_STATUS}" \
+                '{
+                  name: $name,
+                  event: {
+                    completed: {failed: {message: $message}},
+                    actor: $actor
+                  }
+                }')
+              ;;
+          esac
+
+          curl -sS -X POST https://api.cursor.com/factory.v1.DeploymentsService/AppendDeploymentEvent \
+            -H "Authorization: Bearer ${TOKEN}" \
+            -H "Content-Type: application/json" \
+            -H "Connect-Protocol-Version: 1" \
+            -d "${EVENT_PAYLOAD}" >/dev/null || true
+
+          echo "Reported Rollouts deployment finished (${JOB_STATUS}) for ${DEPLOYMENT}"
